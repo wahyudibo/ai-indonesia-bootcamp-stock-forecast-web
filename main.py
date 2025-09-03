@@ -1,63 +1,136 @@
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse, JSONResponse
-from fastapi.templating import Jinja2Templates
+from fastapi import FastAPI
 import pickle
 import pandas as pd
-from pathlib import Path
-from datetime import timedelta
+import numpy as np
+import os
+from typing import List
+from pydantic import BaseModel
+from datetime import datetime, timedelta
 
-app = FastAPI()
-templates = Jinja2Templates(directory="templates")
+app = FastAPI(title="Stock Forecast API")
 
-STOCK_MODELS = {
-    "AAPL": "models/aapl_model.pkl",
-    "MSFT": "models/msft_model.pkl",
-    "GOOG": "models/goog_model.pkl",
-}
+# ----------------------------
+# Load LSTM models
+# ----------------------------
+loaded_lstm = {}
+for file in os.listdir():
+    if file.endswith("_lstm.pkl"):
+        ticker = file.replace("_lstm.pkl", "")
+        with open(file, "rb") as f:
+            saved = pickle.load(f)
+        loaded_lstm[ticker] = saved
 
-# Landing page
-@app.get("/", response_class=HTMLResponse)
-async def get_landing(request: Request):
-    return templates.TemplateResponse("index.html", {"request": request})
+# ----------------------------
+# Load exogenous models
+# ----------------------------
+exogen_models = {}
+exogen_tickers = ["Nickel", "Gold", "Copper",
+                  "USDtoIDR", "Coal"]  # adjust as needed
 
-# JSON API: returns historic + predicted
-@app.post("/predict/json")
-async def predict_json(
-    start_date: str = Form(...),
-    end_date: str = Form(...),
-    stock: str = Form(...)
-):
-    model_path = Path(STOCK_MODELS.get(stock))
-    if not model_path.exists():
-        return JSONResponse({"error": "Stock model not found"}, status_code=404)
+for ticker in exogen_tickers:
+    with open(f"{ticker}_hybrid.pkl", "rb") as f:
+        saved = pickle.load(f)
+    exogen_models[ticker] = saved
 
-    with open(model_path, "rb") as f:
-        model = pickle.load(f)
+# ----------------------------
+# Forecast input schema
+# ----------------------------
 
-    # Parse dates
-    start_dt = pd.to_datetime(start_date)
-    end_dt = pd.to_datetime(end_date)
 
-    # Generate predicted date range
-    pred_dates = pd.date_range(start=start_dt, end=end_dt)
-    pred_X = pd.DataFrame({"days": range(len(pred_dates))})
-    predicted = model.predict(pred_X)
+class ForecastRequest(BaseModel):
+    tickers: List[str]
+    start_date: str  # e.g., "2025-01-01"
+    end_date: str    # e.g., "2025-01-30"
 
-    # Generate historic date range (1 month before start_date)
-    hist_start = start_dt - pd.Timedelta(days=30)
-    hist_end = start_dt - pd.Timedelta(days=1)
-    hist_dates = pd.date_range(start=hist_start, end=hist_end)
-    hist_X = pd.DataFrame({"days": range(-30, 0)})
-    historic = model.predict(hist_X)  # dummy historic values from model
+# ----------------------------
+# Recursive forecast function
+# ----------------------------
 
-    return JSONResponse({
-        "stock": stock,
-        "historic": {
-            "dates": hist_dates.strftime("%Y-%m-%d").tolist(),
-            "prices": historic.tolist()
-        },
-        "predicted": {
-            "dates": pred_dates.strftime("%Y-%m-%d").tolist(),
-            "prices": predicted.tolist()
+
+def recursive_forecast(model, scaler_X, scaler_y, last_sequence, future_exogen, n_forecast):
+    predictions = []
+    seq = last_sequence.copy()
+    for i in range(n_forecast):
+        exog_row = future_exogen[i].reshape(1, -1)
+        exog_scaled = scaler_X.transform(exog_row)
+        seq_input = seq[-1].copy()
+        seq_input[1:] = exog_scaled
+        seq = np.vstack([seq[1:], seq_input])
+        X_input = seq.reshape(1, seq.shape[0], seq.shape[1])
+        y_pred_scaled = model.predict(X_input, verbose=0)
+        y_pred = scaler_y.inverse_transform(y_pred_scaled)
+        predictions.append(y_pred[0, 0])
+        seq[-1, 0] = y_pred_scaled
+    return predictions
+
+# ----------------------------
+# Generate exogenous forecast
+# ----------------------------
+
+
+def generate_exogen_forecast(start_date, end_date):
+    forecast_df = pd.DataFrame()
+    for ticker, model_data in exogen_models.items():
+        model = model_data["prophet"]
+        model_xgb = model_data["xgb"]
+        last_residuals = model_data["last_residuals"].copy()
+        last_date = model_data["last_date"]
+
+        n_forecast = (pd.to_datetime(end_date) - last_date).days
+        if n_forecast <= 0:
+            continue
+
+        future = model.make_future_dataframe(periods=n_forecast, freq="D")
+        prophet_forecast = model.predict(future)
+        prophet_forecast = prophet_forecast.set_index(
+            "ds")["yhat"].loc[start_date:end_date]
+
+        xgb_forecast = []
+        for _ in range(len(prophet_forecast)):
+            features = last_residuals[-10:].reshape(1, -1)
+            res_pred = model_xgb.predict(features)[0]
+            xgb_forecast.append(res_pred)
+            last_residuals = np.append(last_residuals, res_pred)
+
+        hybrid_forecast = prophet_forecast.values + np.array(xgb_forecast)
+        forecast_df[ticker] = hybrid_forecast
+
+    forecast_df.index = prophet_forecast.index
+    return forecast_df
+
+# ----------------------------
+# Forecast endpoint
+# ----------------------------
+
+
+@app.post("/forecast")
+def forecast(request: ForecastRequest):
+    start_date = pd.to_datetime(request.start_date)
+    end_date = pd.to_datetime(request.end_date)
+    n_forecast = (end_date - start_date).days + 1
+
+    # 1. Generate exogenous forecasts
+    exogen_future = generate_exogen_forecast(start_date, end_date)
+
+    results = {}
+    for ticker in request.tickers:
+        if ticker not in loaded_lstm:
+            continue
+
+        model_data = loaded_lstm[ticker]
+        last_sequence = model_data["x_seq"][-1]
+        model = model_data["model"]
+        scaler_X = model_data["scaler_X"]
+        scaler_y = model_data["scaler_y"]
+
+        # drop target column from exogen_future if present
+        exog_for_lstm = exogen_future.values
+
+        preds = recursive_forecast(
+            model, scaler_X, scaler_y, last_sequence, exog_for_lstm, n_forecast)
+        results[ticker] = {
+            "dates": exogen_future.index.strftime("%Y-%m-%d").tolist(),
+            "predicted_close": preds
         }
-    })
+
+    return results

@@ -2,156 +2,125 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Stock Forecast</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script src="https://cdn.tailwindcss.com"></script>
+    <link
+      href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css"
+      rel="stylesheet"
+    />
   </head>
-  <body class="bg-gray-100 min-h-screen flex flex-col items-center py-8">
-    <h1
-      class="text-4xl md:text-5xl text-center mb-8 bg-clip-text drop-shadow-lg tracking-wide"
-    >
-      Stock Forecast
-    </h1>
+  <body class="bg-gray-100 flex flex-col items-center justify-start min-h-screen p-8">
+    <h1 class="text-4xl font-extrabold text-black mb-8">📈 Stock Forecast</h1>
 
-    <!-- Form container -->
-    <div class="max-w-md w-full bg-white p-6 rounded shadow">
-      <form id="forecastForm" class="space-y-4">
-        <label class="block">
-          Start Date:
-          <input
-            type="date"
-            name="start_date"
-            id="startDate"
-            class="mt-1 block w-full border rounded px-2 py-1"
-          />
-        </label>
-        <label class="block">
-          End Date:
-          <input
-            type="date"
-            name="end_date"
-            id="endDate"
-            class="mt-1 block w-full border rounded px-2 py-1"
-          />
-        </label>
-        <label class="block">
-          Stock:
-          <select
-            name="stock"
-            class="mt-1 block w-full border rounded px-2 py-1"
-          >
-            <option value="AAPL">AAPL</option>
-            <option value="MSFT">MSFT</option>
-            <option value="GOOG">GOOG</option>
-          </select>
-        </label>
-        <button
-          type="submit"
-          class="w-full bg-blue-500 text-white px-4 py-2 rounded hover:bg-blue-600"
-        >
+    <form id="forecastForm" class="bg-white shadow-md rounded px-8 pt-6 pb-8 mb-6 w-full max-w-lg">
+      <div class="mb-4">
+        <label class="block text-gray-700">Stock:</label>
+        <select name="stock" class="w-full border rounded p-2">
+          {% for s in stocks %}
+            <option value="{{ s }}" {% if s == selected_stock %}selected{% endif %}>{{ s }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="mb-4">
+        <label class="block text-gray-700">Start Date:</label>
+        <input type="date" name="start_date" id="startDate" class="mt-1 block w-full border rounded px-2 py-1"/>
+      </div>
+      <div class="mb-4">
+        <label class="block text-gray-700">End Date:</label>
+        <input type="date" name="end_date" id="endDate" class="mt-1 block w-full border rounded px-2 py-1"/>
+      </div>
+      <div class="flex items-center justify-between">
+        <button class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded" type="submit">
           Predict
         </button>
-      </form>
-    </div>
-
-    <div id="chartContainer" class="mt-8 w-full px-4 hidden">
-      <div class="overflow-x-auto">
-        <canvas
-          id="forecastChart"
-          class="min-w-[900px] h-80 bg-white rounded shadow"
-        ></canvas>
       </div>
+    </form>
+
+    <div id="chartContainer" class="w-full max-w-4xl bg-white shadow-md rounded p-6 hidden">
+      <canvas id="forecastChart" class="w-full h-96"></canvas>
     </div>
 
     <script>
       const formatLocalDate = (date) => {
-  const yyyy = date.getFullYear();
-  const mm = String(date.getMonth() + 1).padStart(2, "0"); // Months are 0-indexed
-  const dd = String(date.getDate()).padStart(2, "0");
-  return `${yyyy}-${mm}-${dd}`;
-};
+        const yyyy = date.getFullYear();
+        const mm = String(date.getMonth() + 1).padStart(2, "0");
+        const dd = String(date.getDate()).padStart(2, "0");
+        return `${yyyy}-${mm}-${dd}`;
+      };
 
       document.addEventListener("DOMContentLoaded", () => {
         const startInput = document.getElementById("startDate");
         const endInput = document.getElementById("endDate");
-
         const today = new Date();
         const nextMonth = new Date();
         nextMonth.setMonth(today.getMonth() + 1);
-
-        // Format date as yyyy-mm-dd for input[type=date]
-        const formatDate = (date) => date.toISOString().split("T")[0];
-
         startInput.value = formatLocalDate(today);
         endInput.value = formatLocalDate(nextMonth);
+      });
 
-        const form = document.getElementById("forecastForm");
-        const chartContainer = document.getElementById("chartContainer");
-        const ctx = document.getElementById("forecastChart");
-        let chartInstance = null;
+      const ctx = document.getElementById("forecastChart").getContext("2d");
+      let chart;
 
-        form.addEventListener("submit", async (e) => {
-          e.preventDefault();
-          const formData = new FormData(form);
-          const data = new URLSearchParams(formData);
+      document.getElementById("forecastForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const formData = new FormData(e.target);
+        const res = await fetch("/api/predict", { method: "POST", body: formData });
+        const data = await res.json();
 
-          const response = await fetch("/predict/json", {
-            method: "POST",
-            body: data,
-          });
+        if (data.error) {
+          alert(data.error);
+          return;
+        }
 
-          const result = await response.json();
+        // Build combined labels
+        const labels = [...data.historic.dates, ...data.predicted.dates];
 
-          // Only show chart if there is data
-          if (!result.historic || !result.predicted) {
-            chartContainer.classList.add("hidden");
-            return;
-          }
-          chartContainer.classList.remove("hidden");
+        // Historic dataset
+        const historicData = {
+          label: "Historic",
+          data: [
+            ...data.historic.values,
+            ...new Array(data.predicted.values.length).fill(null)
+          ],
+          borderColor: "rgba(75, 192, 192, 1)",
+          backgroundColor: "rgba(75, 192, 192, 0.2)",
+          fill: false,
+          tension: 0.3,
+        };
 
-          const labels = [...result.historic.dates, ...result.predicted.dates];
-          const historicData = result.historic.prices;
-          const predictedData = new Array(historicData.length)
-            .fill(null)
-            .concat(result.predicted.prices);
+        // Predicted dataset
+        const predictedData = {
+          label: "Predicted",
+          data: [
+            ...new Array(data.historic.values.length).fill(null),
+            ...data.predicted.values
+          ],
+          borderColor: "rgba(255, 99, 132, 1)",
+          backgroundColor: "rgba(255, 99, 132, 0.2)",
+          fill: false,
+          borderDash: [5, 5],
+          tension: 0.3,
+        };
 
-          if (chartInstance) chartInstance.destroy();
+        if (chart) chart.destroy();
 
-          chartInstance = new Chart(ctx, {
-            type: "line",
-            data: {
-              labels: labels,
-              datasets: [
-                {
-                  label: "Historic",
-                  data: [
-                    ...historicData,
-                    ...new Array(result.predicted.prices.length).fill(null),
-                  ],
-                  borderColor: "rgba(75, 192, 192, 1)",
-                  backgroundColor: "rgba(75, 192, 192, 0.2)",
-                  tension: 0.3,
-                },
-                {
-                  label: "Predicted",
-                  data: predictedData,
-                  borderColor: "rgba(255, 99, 132, 1)",
-                  backgroundColor: "rgba(255, 99, 132, 0.2)",
-                  tension: 0.3,
-                },
-              ],
+        chart = new Chart(ctx, {
+          type: "line",
+          data: { labels: labels, datasets: [historicData, predictedData] },
+          options: {
+            responsive: true,
+            plugins: {
+              legend: { position: "top" },
+              title: { display: true, text: "Historic vs Predicted Stock Prices" },
             },
-            options: {
-              responsive: true,
-              maintainAspectRatio: false,
-              scales: {
-                x: { title: { display: true, text: "Date" } },
-                y: { title: { display: true, text: "Price" } },
-              },
+            scales: {
+              x: { ticks: { autoSkip: true, maxTicksLimit: 10 } },
+              y: { beginAtZero: false },
             },
-          });
+          },
         });
+
+        document.getElementById("chartContainer").classList.remove("hidden");
       });
     </script>
   </body>
